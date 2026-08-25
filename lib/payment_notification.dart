@@ -243,13 +243,17 @@ class PaymentNotificationParser {
   }) {
     final packageName = event.packageName?.trim() ?? '';
     if (!_packageLabels.containsKey(packageName)) {
-      logger?.call('Rejected notification from unsupported package: $packageName');
+      logger?.call(
+        'Rejected notification from unsupported package: $packageName',
+      );
       return null;
     }
 
     final candidate = _buildCandidateText(event);
     if (candidate.isEmpty) {
-      logger?.call('Rejected notification from $packageName because candidate text was empty');
+      logger?.call(
+        'Rejected notification from $packageName because candidate text was empty',
+      );
       return null;
     }
 
@@ -280,6 +284,7 @@ class PaymentNotificationParser {
     final counterparty = _extractCounterparty(candidate, direction);
     final rawTitle = event.title?.trim() ?? '';
     final rawBody = event.text?.trim() ?? '';
+    final receivedAt = event.createAt ?? DateTime.now();
     final transactionKey = _buildTransactionKey(
       packageName: packageName,
       appName: _packageLabels[packageName] ?? packageName,
@@ -295,6 +300,7 @@ class PaymentNotificationParser {
       rawTitle: rawTitle,
       rawBody: rawBody,
       rawText: candidate,
+      receivedAt: receivedAt,
     );
 
     logger?.call(
@@ -311,7 +317,7 @@ class PaymentNotificationParser {
           '${packageName}_${event.timestamp ?? event.createAt?.millisecondsSinceEpoch ?? DateTime.now().millisecondsSinceEpoch}',
       packageName: packageName,
       appName: _packageLabels[packageName] ?? packageName,
-      receivedAt: event.createAt ?? DateTime.now(),
+      receivedAt: receivedAt,
       rawTitle: rawTitle,
       rawBody: rawBody,
       rawText: candidate,
@@ -343,12 +349,14 @@ class PaymentNotificationParser {
     required String rawTitle,
     required String rawBody,
     required String rawText,
+    required DateTime receivedAt,
   }) {
     final parts = <String>[
       'package=${_normalizeKeyPart(packageName)}',
       'app=${_normalizeKeyPart(appName)}',
       'direction=${direction.name}',
       'status=${status.name}',
+      'date=${_formatKeyDate(receivedAt)}',
       'amount=${amount == null ? 'na' : amount.toStringAsFixed(2)}',
       'counterparty=${_normalizeKeyPart(counterparty)}',
       'upi=${_normalizeKeyPart(upiId)}',
@@ -361,6 +369,12 @@ class PaymentNotificationParser {
       'text=${_normalizeKeyPart(rawText)}',
     ];
     return parts.join('|');
+  }
+
+  static String _formatKeyDate(DateTime value) {
+    final month = value.month.toString().padLeft(2, '0');
+    final day = value.day.toString().padLeft(2, '0');
+    return '${value.year}-$month-$day';
   }
 
   static String _normalizeKeyPart(String? value) {
@@ -463,11 +477,8 @@ class PaymentNotificationParser {
     }
 
     if (packageName == 'com.phonepe.app') {
-      final incomingPhonePe = _containsAny(lower, [
-        'sent ₹',
-        'sent rs',
-        'sent inr',
-      ]) &&
+      final incomingPhonePe =
+          _containsAny(lower, ['sent ₹', 'sent rs', 'sent inr']) &&
           _containsAny(lower, [
             'to you',
             'to your bank account',

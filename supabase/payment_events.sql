@@ -1,5 +1,6 @@
 create table if not exists public.payment_events (
   id uuid primary key default gen_random_uuid(),
+  transaction_key text,
   source_id text not null unique,
   package_name text not null,
   app_name text not null,
@@ -19,6 +20,13 @@ create table if not exists public.payment_events (
   masked_account text,
   created_at timestamptz not null default now()
 );
+
+-- Required by the client-side upsert used to deduplicate notifications.
+alter table public.payment_events
+  add column if not exists transaction_key text;
+
+create unique index if not exists payment_events_transaction_key_uidx
+  on public.payment_events (transaction_key);
 
 create index if not exists payment_events_timestamp_idx
   on public.payment_events (timestamp desc);
