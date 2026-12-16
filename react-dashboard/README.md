@@ -1,47 +1,9 @@
 # Payment Tracker Dashboard
 
-React + Vite dashboard that reads payment rows from Supabase.
+React + Vite dashboard for successful incoming payments owned by the signed-in Supabase user.
 
-## Setup
+Copy `.env.local.example` to `.env.local` and provide `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` (a publishable/anon key). Run `npm ci` and `npm run dev`, then sign in with the same owner account used on Android.
 
-Copy `.env.local.example` to `.env.local` in this folder and keep your values there:
+Apply the secure database migration and provision the owner account before rollout. See the root README for coordinated deployment and legacy-record ownership instructions. Anonymous reads are no longer supported. The dashboard defaults to today in India Standard Time (Asia/Kolkata). Use **All dates** or choose another date to browse history. Server-side pagination supports 25, 50 (default), or 100 payments per page, with first/previous/next/last controls and an exact matching count. Search, app, and date filters apply across the entire history and reset to page 1. Page summaries and day subtotals describe only the current page.
 
-```bash
-cp .env.local.example .env.local
-```
-
-Then install and run:
-
-```bash
-npm install
-npm run dev
-```
-
-## Data Source
-
-The dashboard reads from the `public.payment_events` table.
-
-Required columns used by the app:
-
-- `source_id`
-- `package_name`
-- `app_name`
-- `amount`
-- `received`
-- `payee_name`
-- `timestamp`
-- `status`
-- `transaction_id`
-- `reference_id`
-- `upi_id`
-- `currency`
-- `raw_title`
-- `raw_body`
-- `raw_text`
-- `note`
-- `masked_account`
-
-## Notes
-
-- This is a personal project setup with direct Supabase reads.
-- The dashboard only needs the anon/publishable key because the table has public select policy enabled.
+`npm test` runs isolated PostgreSQL security/ingestion tests with PGlite. `npm run build` verifies the production bundle. Neither command modifies a live database.
