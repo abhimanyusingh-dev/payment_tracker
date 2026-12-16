@@ -1,19 +1,20 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'payment_backend.dart';
 import 'payment_notification.dart';
+import 'payment_history_controller.dart';
+import 'payment_store.dart';
 import 'payment_sync.dart';
-import 'supabase_config.dart';
+import 'supabase_settings.dart';
+import 'auth_gate.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(
-    url: supabaseUrl,
-    publishableKey: supabaseAnonKey,
-  );
+  if (isSupabaseConfigured) {
+    await PaymentBackendClient.instance.initialize();
+  }
   runApp(const PaymentTrackerApp());
 }
 
@@ -33,7 +34,7 @@ class PaymentTrackerApp extends StatelessWidget {
         ),
         scaffoldBackgroundColor: const Color(0xFFF5F7FA),
       ),
-      home: const PaymentFeedScreen(),
+      home: const PaymentAuthGate(child: PaymentFeedScreen()),
     );
   }
 }
@@ -45,58 +46,86 @@ class PaymentFeedScreen extends StatefulWidget {
   State<PaymentFeedScreen> createState() => _PaymentFeedScreenState();
 }
 
-class _PaymentFeedScreenState extends State<PaymentFeedScreen> {
+class _PaymentFeedScreenState extends State<PaymentFeedScreen>
+    with WidgetsBindingObserver {
   static const Duration _watchdogInterval = Duration(seconds: 30);
   static const Duration _healthHeartbeatInterval = Duration(minutes: 15);
-  final List<PaymentNotification> _payments = <PaymentNotification>[];
+  PaymentHistoryController? _history;
   StreamSubscription<PaymentNotification>? _subscription;
   Timer? _watchdogTimer;
   ListenerState _listenerState = ListenerState.inactive;
   bool _booting = true;
   bool _watchdogRunning = false;
-  bool? _lastRunningState;
+  bool _checking = false;
+  int _queuedCount = 0;
   DateTime? _lastHealthLogAt;
+  DateTime? _lastHistoryAttempt;
+  bool _historyLoadFailed = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     PaymentSync.ensureUiBridge();
-    _subscription = PaymentSync.payments.listen((payment) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _payments.insert(0, payment);
-      });
+    _subscription = PaymentSync.payments.listen((_) {
+      unawaited(_history?.reload());
     });
-    _bootstrap();
+    unawaited(_loadHistory());
     _startWatchdog();
+  }
+
+  Future<void> _loadHistory() async {
+    try {
+      final store = await PaymentStore.instance;
+      if (!mounted) return;
+      _history = PaymentHistoryController(
+        store: store,
+        synchronize: PaymentBackendClient.instance.syncHistory,
+      )..addListener(_historyChanged);
+      await _history!.reload();
+      if (mounted) unawaited(_syncHistory());
+    } catch (_) {
+      if (mounted) setState(() => _historyLoadFailed = true);
+    }
+  }
+
+  void _historyChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _syncHistory() async {
+    final history = _history;
+    if (history == null) return;
+    _lastHistoryAttempt = DateTime.now();
+    await history.sync();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_history?.reload());
+      unawaited(_syncHistory());
+    }
   }
 
   @override
   void dispose() {
     _watchdogTimer?.cancel();
     _subscription?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _history?.dispose();
     super.dispose();
   }
 
   Future<void> _bootstrap() async {
-    final state = await PaymentSync.startListening();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _listenerState = state;
-      _booting = false;
-    });
-    await _recordServiceHealth(state == ListenerState.listening ? 'running' : 'inactive');
+    await _history?.reload();
+    await Future.wait([_checkListenerHealth(), _syncHistory()]);
   }
 
   void _startWatchdog() {
     if (_watchdogRunning) {
       return;
     }
-
     _watchdogRunning = true;
     _watchdogTimer = Timer.periodic(_watchdogInterval, (_) {
       unawaited(_checkListenerHealth());
@@ -105,58 +134,52 @@ class _PaymentFeedScreenState extends State<PaymentFeedScreen> {
   }
 
   Future<void> _checkListenerHealth() async {
-    final running = await PaymentSync.isRunning();
-    if (!mounted) {
+    if (_checking) {
       return;
     }
-
-    if (!running) {
-      if (_lastRunningState != false) {
-        await _recordServiceHealth(
-          'stopped',
-          reason: 'Watchdog observed the listener service was not running',
-        );
+    _checking = true;
+    try {
+      await _history?.reload();
+      if ((_lastHistoryAttempt == null ||
+              DateTime.now().difference(_lastHistoryAttempt!) >=
+                  const Duration(minutes: 5)) &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        unawaited(_syncHistory());
       }
-      final restored = await PaymentSync.ensureRunning();
+      final state = await PaymentSync.startListening();
+      final pending = await PaymentBackendClient.instance.pendingCount();
+      unawaited(PaymentBackendClient.instance.flush());
       if (!mounted) {
         return;
       }
-      if (restored) {
-        await _recordServiceHealth(
-          'restarted',
-          reason: 'Watchdog restarted the listener service',
-        );
+      setState(() {
+        _listenerState = state;
+        _queuedCount = pending;
+        _booting = false;
+      });
+      final now = DateTime.now();
+      if (_lastHealthLogAt == null ||
+          now.difference(_lastHealthLogAt!) >= _healthHeartbeatInterval) {
+        await _recordServiceHealth(state.name);
       }
-      setState(() {
-        _listenerState = restored ? ListenerState.listening : ListenerState.inactive;
-      });
-      _lastRunningState = restored;
-      return;
-    }
-
-    if (_listenerState != ListenerState.listening) {
-      setState(() {
-        _listenerState = ListenerState.listening;
-      });
-    }
-
-    _lastRunningState = true;
-    final now = DateTime.now();
-    final shouldHeartbeat = _lastHealthLogAt == null ||
-        now.difference(_lastHealthLogAt!) >= _healthHeartbeatInterval ||
-        _listenerState != ListenerState.listening;
-    if (shouldHeartbeat) {
-      await _recordServiceHealth(
-        'running',
-        reason: 'Watchdog confirmed the listener service is healthy',
-      );
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _listenerState = ListenerState.inactive;
+          _booting = false;
+        });
+      }
+    } finally {
+      _checking = false;
     }
   }
 
-  Future<void> _recordServiceHealth(
-    String outcome, {
-    String? reason,
-  }) async {
+  Future<void> _signOut() async {
+    await PaymentBackendClient.instance.signOut();
+    await PaymentSync.stopListening();
+  }
+
+  Future<void> _recordServiceHealth(String outcome, {String? reason}) async {
     _lastHealthLogAt = DateTime.now();
     await PaymentBackendClient.instance.logServiceHealth(
       outcome: outcome,
@@ -196,7 +219,10 @@ class _PaymentFeedScreenState extends State<PaymentFeedScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final total = _payments.length;
+    final history = _history;
+    final payments = history?.history.payments ?? const <SavedPayment>[];
+    final total = history?.history.total ?? 0;
+    final queuedCount = history?.history.pendingCount ?? _queuedCount;
 
     return Scaffold(
       body: Container(
@@ -239,6 +265,18 @@ class _PaymentFeedScreenState extends State<PaymentFeedScreen> {
                           height: 1.4,
                         ),
                       ),
+                      const SizedBox(height: 12),
+                      Text(
+                        '$queuedCount payment${queuedCount == 1 ? '' : 's'} waiting to sync',
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      TextButton(
+                        onPressed: _signOut,
+                        child: const Text(
+                          'Sign out',
+                          style: TextStyle(color: Colors.white),
+                        ),
+                      ),
                       const SizedBox(height: 20),
                       _StatusCard(
                         label: _statusText(),
@@ -254,11 +292,78 @@ class _PaymentFeedScreenState extends State<PaymentFeedScreen> {
                             ? 'Open access'
                             : 'Refresh',
                       ),
+                      const SizedBox(height: 16),
+                      Text(
+                        'Saved payment history',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        history?.syncing == true
+                            ? 'Syncing with Supabase…'
+                            : history?.history.lastSyncedAt == null
+                            ? 'Saved on this phone. Connect to download your existing payments.'
+                            : 'Last synced: ${_PaymentCard._formatDate(history!.history.lastSyncedAt!)}',
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      if (history?.syncError != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            history!.syncError!,
+                            style: const TextStyle(color: Color(0xFFFFD87A)),
+                          ),
+                        ),
+                      if (history?.storageError != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            history!.storageError!,
+                            style: const TextStyle(color: Color(0xFFFFD87A)),
+                          ),
+                        ),
+                      TextButton.icon(
+                        onPressed: history == null || history.syncing
+                            ? null
+                            : _syncHistory,
+                        icon: const Icon(Icons.sync),
+                        label: const Text('Sync payments'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: Colors.white,
+                        ),
+                      ),
+                      Text(
+                        'Showing ${payments.length} of $total saved payments · available offline',
+                        style: const TextStyle(color: Colors.white),
+                      ),
                     ],
                   ),
                 ),
               ),
-              if (_payments.isEmpty)
+              if (_historyLoadFailed)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: TextButton(
+                      onPressed: () {
+                        setState(() => _historyLoadFailed = false);
+                        unawaited(_loadHistory());
+                      },
+                      child: const Text(
+                        'Unable to open saved payments. Tap to retry.',
+                      ),
+                    ),
+                  ),
+                )
+              else if (history == null || history.loading)
+                const SliverToBoxAdapter(
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (payments.isEmpty)
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -273,13 +378,26 @@ class _PaymentFeedScreenState extends State<PaymentFeedScreen> {
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
                   sliver: SliverList.separated(
-                    itemCount: _payments.length,
+                    itemCount: payments.length,
                     separatorBuilder: (context, index) =>
                         const SizedBox(height: 12),
                     itemBuilder: (context, index) {
-                      final payment = _payments[index];
-                      return _PaymentCard(payment: payment);
+                      final saved = payments[index];
+                      return _PaymentCard(
+                        payment: saved.payment,
+                        pendingUpload: saved.pendingUpload,
+                      );
                     },
+                  ),
+                ),
+              if (history?.hasMore == true)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: FilledButton.tonal(
+                      onPressed: history!.loadMore,
+                      child: const Text('Load older payments'),
+                    ),
                   ),
                 ),
               const SliverToBoxAdapter(child: SizedBox(height: 24)),
@@ -355,7 +473,7 @@ class _StatusCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '$count payment notification${count == 1 ? '' : 's'} captured',
+                  '$count payment${count == 1 ? '' : 's'} saved on this phone',
                   style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.78),
                     fontSize: 13,
@@ -407,7 +525,7 @@ class _EmptyState extends StatelessWidget {
       ListenerState.inactive =>
         'Once a payment alert arrives, we will parse the amount, sender, receiver, UPI ID, and transaction reference here.',
       ListenerState.listening =>
-        'We are connected. When a payment notification arrives, the parsed details will appear here.',
+        'No saved payments yet. Sync to download your existing payments, or wait for a new payment notification.',
     };
 
     return Container(
@@ -457,9 +575,10 @@ class _EmptyState extends StatelessWidget {
 }
 
 class _PaymentCard extends StatelessWidget {
-  const _PaymentCard({required this.payment});
+  const _PaymentCard({required this.payment, this.pendingUpload = false});
 
   final PaymentNotification payment;
+  final bool pendingUpload;
 
   Color _chipColor(PaymentStatus status) {
     return switch (status) {
@@ -545,6 +664,12 @@ class _PaymentCard extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: <Widget>[
+              _Chip(
+                label: pendingUpload ? 'Waiting to upload' : 'Synced',
+                color: pendingUpload
+                    ? const Color(0xFFB45309)
+                    : const Color(0xFF0F766E),
+              ),
               _Chip(
                 label: payment.directionLabel,
                 color: const Color(0xFF0F766E),

@@ -8,6 +8,7 @@ import 'package:flutter_notification_listener/flutter_notification_listener.dart
 
 import 'payment_backend.dart';
 import 'payment_notification.dart';
+import 'supabase_settings.dart';
 
 enum ListenerState { unsupported, permissionRequired, listening, inactive }
 
@@ -121,69 +122,23 @@ class PaymentSync {
   }
 
   static void _emit(PaymentNotification notification) {
-    final signature = _signature(notification);
-    if (signature.isEmpty) {
-      _log('Dropped notification because signature was empty');
-      return;
-    }
-
-    final now = notification.receivedAt;
+    final signature =
+        '${notification.transactionKey}:${notification.status.name}';
+    final now = DateTime.now();
     _recentSignatures.removeWhere(
-      (key, seenAt) => now.difference(seenAt).abs() > _dedupeWindow,
+      (_, seenAt) => now.difference(seenAt) > _dedupeWindow,
     );
-
-    final lastSeen = _recentSignatures[signature];
-    if (lastSeen != null && now.difference(lastSeen).abs() <= _dedupeWindow) {
-      _log(
-        'Deduped notification: sourceId=${notification.sourceId} app=${notification.appName} '
-        'amount=${notification.amount?.toStringAsFixed(2) ?? 'null'}',
-      );
-      unawaited(
-        PaymentBackendClient.instance.logDiagnostic(
-          stage: 'dedupe',
-          outcome: 'dropped',
-          reason: 'Duplicate signature within $_dedupeWindow',
-          payment: notification,
-          background: true,
-        ),
-      );
+    if (_recentSignatures.containsKey(signature)) {
       return;
     }
-
     _recentSignatures[signature] = now;
-    _log(
-      'Accepted notification for UI: sourceId=${notification.sourceId} '
-      'app=${notification.appName} amount=${notification.amount?.toStringAsFixed(2) ?? 'null'}',
-    );
     _controller.add(notification);
   }
 
-  static String _signature(PaymentNotification notification) {
-    final normalizedCounterparty =
-        notification.counterparty?.trim().toLowerCase() ?? '';
-    final normalizedUpiId = notification.upiId?.trim().toLowerCase() ?? '';
-    final normalizedTransactionId =
-        notification.transactionId?.trim().toLowerCase() ?? '';
-    final normalizedReferenceId =
-        notification.referenceId?.trim().toLowerCase() ?? '';
-    final normalizedNote = notification.note?.trim().toLowerCase() ?? '';
-    final normalizedMaskedAccount =
-        notification.maskedAccount?.trim().toLowerCase() ?? '';
-    final amount = notification.amount?.toStringAsFixed(2) ?? 'na';
-
-    return [
-      notification.packageName.trim().toLowerCase(),
-      notification.appName.trim().toLowerCase(),
-      notification.direction.name,
-      notification.status.name,
-      amount,
-      normalizedCounterparty,
-      normalizedUpiId,
-      normalizedTransactionId,
-      normalizedReferenceId,
-      normalizedNote,
-      normalizedMaskedAccount,
-    ].join('|');
+  static Future<void> stopListening() async {
+    if (_isAndroid) {
+      await NotificationsListener.stopService();
+    }
   }
 
   static void _log(String message) {
@@ -193,83 +148,42 @@ class PaymentSync {
 
 @pragma('vm:entry-point')
 void paymentSyncBackgroundNotificationCallback(NotificationEvent event) {
-  developer.log(
-    'Raw notification: package=${event.packageName} title=${event.title} '
-    'text=${event.text} id=${event.id} uniqueId=${event.uniqueId} timestamp=${event.timestamp}',
-    name: 'PaymentTracker',
-  );
+  unawaited(_captureNotification(event));
+}
 
-  final packageName = event.packageName?.toString() ?? '';
-  if (packageName.isNotEmpty) {
-    unawaited(
-      PaymentBackendClient.instance.logDiagnostic(
-        stage: 'receive',
-        outcome: 'observed',
-        packageName: packageName,
-        rawTitle: event.title?.toString(),
-        rawBody: event.text?.toString(),
-        rawText: event.raw?.toString(),
-        reason: 'Raw notification observed by the listener service',
-        background: true,
-      ),
-    );
-  }
-
-  String? parseReason;
-  final parsed = PaymentNotificationParser.tryParse(
-    event,
-    logger: (message) {
-      parseReason = message;
-      developer.log(message, name: 'PaymentTracker');
-    },
-  );
-  if (parsed == null) {
-    unawaited(
-      PaymentBackendClient.instance.logDiagnostic(
-        stage: 'parse',
-        outcome: 'rejected',
-        reason: parseReason ?? 'parser returned null',
-        packageName: event.packageName?.toString(),
-        rawTitle: event.title?.toString(),
-        rawBody: event.text?.toString(),
-        rawText: event.raw?.toString(),
-        background: true,
-      ),
-    );
+Future<void> _captureNotification(NotificationEvent event) async {
+  if (!isSupabaseConfigured) {
     return;
   }
-
-  developer.log(
-    'Saving payment: sourceId=${parsed.sourceId} app=${parsed.appName} '
-    'amount=${parsed.amount?.toStringAsFixed(2) ?? 'null'}',
-    name: 'PaymentTracker',
-  );
-
-  unawaited(
-    PaymentBackendClient.instance.savePayment(parsed, background: true),
-  );
-
-  final sendPort = IsolateNameServer.lookupPortByName(PaymentSync._uiPortName);
-  if (sendPort == null) {
+  final savedKeys = <String>[];
+  try {
+    // Starting a headless engine also resumes durable retries. Diagnostics for
+    // supported payment apps retain parser rejections independently of payments.
+    if (!PaymentNotificationParser.supportsPackage(event.packageName)) {
+      await PaymentBackendClient.instance.initialize();
+      return;
+    }
+    for (final parsed in PaymentNotificationParser.parseAll(event)) {
+      if (!await PaymentBackendClient.instance.savePayment(
+        parsed,
+        background: true,
+      )) {
+        continue;
+      }
+      savedKeys.add(parsed.transactionKey);
+      IsolateNameServer.lookupPortByName(
+        PaymentSync._uiPortName,
+      )?.send(parsed.toMap());
+    }
+  } catch (_) {
     developer.log(
-      'UI bridge not available for sourceId=${parsed.sourceId}',
+      'Payment capture could not complete; check local storage and configuration',
       name: 'PaymentTracker',
     );
-    unawaited(
-      PaymentBackendClient.instance.logDiagnostic(
-        stage: 'forward',
-        outcome: 'ui_bridge_missing',
-        payment: parsed,
-        reason: 'No UI isolate port was registered',
-        background: true,
-      ),
+  } finally {
+    await PaymentBackendClient.instance.capturePaymentDiagnostic(
+      event,
+      savedKeys: savedKeys,
     );
-    return;
   }
-
-  sendPort.send(parsed.toMap());
-  developer.log(
-    'Forwarded payment to UI: sourceId=${parsed.sourceId}',
-    name: 'PaymentTracker',
-  );
 }

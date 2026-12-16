@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter_notification_listener/flutter_notification_listener.dart';
 
 typedef PaymentParseLogger = void Function(String message);
@@ -5,6 +8,16 @@ typedef PaymentParseLogger = void Function(String message);
 enum PaymentDirection { incoming, outgoing, unknown }
 
 enum PaymentStatus { success, failed, pending, reversed, unknown }
+
+extension PaymentStatusPriority on PaymentStatus {
+  int get priority => switch (this) {
+    PaymentStatus.unknown => 0,
+    PaymentStatus.pending => 1,
+    PaymentStatus.failed => 2,
+    PaymentStatus.success => 3,
+    PaymentStatus.reversed => 4,
+  };
+}
 
 class PaymentNotification {
   final String transactionKey;
@@ -76,6 +89,36 @@ class PaymentNotification {
       note: map['note']?.toString(),
       maskedAccount: map['maskedAccount']?.toString(),
     );
+  }
+
+  factory PaymentNotification.fromBackend(Map<String, dynamic> row) {
+    final id = row['id']?.toString() ?? '';
+    final timestamp = DateTime.tryParse(row['timestamp']?.toString() ?? '');
+    if (id.isEmpty || timestamp == null) {
+      throw const FormatException('Invalid payment history record');
+    }
+    final key = row['transaction_key']?.toString() ?? '';
+    return PaymentNotification.fromMap({
+      // Legacy payments without a transaction key must remain separate records.
+      'transactionKey': key.isEmpty ? 'remote:$id' : key,
+      'sourceId': row['source_id'],
+      'packageName': row['package_name'],
+      'appName': row['app_name'],
+      'receivedAt': timestamp.toUtc().toIso8601String(),
+      'rawTitle': row['raw_title'],
+      'rawBody': row['raw_body'] ?? row['raw_text'],
+      'rawText': row['raw_text'],
+      'direction': row['received'] == true ? 'incoming' : 'outgoing',
+      'status': row['status'],
+      'amount': num.tryParse(row['amount']?.toString() ?? ''),
+      'currency': row['currency'],
+      'counterparty': row['payee_name'],
+      'upiId': row['upi_id'],
+      'transactionId': row['transaction_id'],
+      'referenceId': row['reference_id'],
+      'note': row['note'],
+      'maskedAccount': row['masked_account'],
+    });
   }
 
   Map<String, dynamic> toMap() {
@@ -192,11 +235,11 @@ class PaymentNotificationParser {
   };
 
   static final RegExp _amountPrefix = RegExp(
-    r'(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)',
+    r'(?:₹|\brs\.?|\binr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![0-9,]|\.[0-9])',
     caseSensitive: false,
   );
   static final RegExp _amountSuffix = RegExp(
-    r'([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:₹|rs\.?|inr)',
+    r'\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:₹|rs\.?\b|inr\b)',
     caseSensitive: false,
   );
   static final RegExp _upiId = RegExp(
@@ -216,26 +259,70 @@ class PaymentNotificationParser {
     caseSensitive: false,
   );
 
-  static const List<String> _paymentKeywords = [
-    'payment',
-    'paid',
-    'received',
-    'credited',
-    'debited',
-    'sent',
-    'transfer',
-    'transferred',
-    'withdrawn',
-    'refund',
-    'reversed',
-    'failed',
-    'success',
-    'pending',
-    'upi',
-    'imps',
-    'neft',
-    'rtgs',
-  ];
+  /// MessagingStyle may include several receipts in one notification update.
+  static List<PaymentNotification> parseAll(
+    NotificationEvent event, {
+    PaymentParseLogger? logger,
+  }) {
+    final messages = _phonePeMessages(event);
+    if (event.isGroup == true || messages.isEmpty) {
+      final payment = tryParse(event, logger: logger);
+      return payment == null ? [] : [payment];
+    }
+    final payments = <String, PaymentNotification>{};
+    for (final message in messages) {
+      final payment = tryParse(
+        NotificationEvent.fromMap({
+          '_id': event.uniqueId,
+          'key': event.key,
+          'package_name': event.packageName,
+          'timestamp': event.timestamp,
+          'title': message['sender'],
+          'text': message['text'],
+          'receiptMessages': [message],
+        }),
+        logger: logger,
+      );
+      if (payment != null) payments[payment.transactionKey] = payment;
+    }
+    return payments.values.toList();
+  }
+
+  static List<Map<String, Object>> _phonePeMessages(NotificationEvent event) {
+    if (event.packageName != 'com.phonepe.app') return [];
+    final raw = event.raw;
+    Object? values = raw?['receiptMessages'];
+    // Compatibility with snapshots captured by 1.0.4, including reconciliation.
+    if (values == null) {
+      final native = raw?['phonepeMetadata'];
+      final notification = native is Map ? native['notification'] : null;
+      final extras = notification is Map ? notification['extras'] : null;
+      values = extras is Map ? extras['android.messages'] : null;
+    }
+    if (values is! List) return [];
+    final result = <Map<String, Object>>[];
+    for (final value in values) {
+      if (value is! Map) continue;
+      final time = value['time'];
+      final text = value['text'];
+      final person = value['sender_person'];
+      final sender = value['sender'] ?? (person is Map ? person['name'] : null);
+      if (time is! int ||
+          time <= 0 ||
+          time > 8640000000000000 ||
+          text is! String ||
+          sender is! String) {
+        continue;
+      }
+      if (_normalize(text).isEmpty || _normalize(sender).isEmpty) continue;
+      result.add({
+        'time': time,
+        'sender': _normalize(sender),
+        'text': _normalize(text),
+      });
+    }
+    return result;
+  }
 
   static PaymentNotification? tryParse(
     NotificationEvent event, {
@@ -257,64 +344,74 @@ class PaymentNotificationParser {
       return null;
     }
 
-    final hasPaymentSignal = _containsPaymentSignal(candidate);
-    if (!hasPaymentSignal) {
-      logger?.call(
-        'Rejected notification from $packageName because no payment signal was found',
-      );
+    if (event.isGroup == true || _isSolicitation(candidate)) {
+      logger?.call('Rejected summary, promotion, or payment request');
       return null;
     }
-
-    final amount = _extractAmount(candidate);
-    final direction = _extractDirection(candidate, packageName: packageName);
+    // GPay Business confirms receipt in the title, then explains the later
+    // bank settlement in its body. Only this exact sentence is neutral context.
+    final directionText =
+        packageName == 'com.google.android.apps.nbu.paisa.merchant' &&
+            _isMerchantReceiptTitle(_normalize(event.title)) &&
+            _normalize(event.text).toLowerCase() ==
+                'the amount will be sent to your bank account.'
+        ? candidate.replaceAll(
+            RegExp(
+              r'The amount will be sent to your bank account\.',
+              caseSensitive: false,
+            ),
+            '',
+          )
+        : candidate;
+    final direction = _extractDirection(
+      directionText,
+      packageName: packageName,
+    );
     if (direction != PaymentDirection.incoming) {
-      logger?.call(
-        'Rejected notification from $packageName because it is not an incoming payment (direction=${direction.name})',
-      );
+      logger?.call('Rejected notification without an incoming payment signal');
       return null;
     }
-    var status = _extractStatus(candidate);
-    if (status == PaymentStatus.unknown) {
-      status = PaymentStatus.success;
+    final amount = _extractAmount(candidate);
+    if (amount == null || amount <= 0 || amount > 9999999999.99) {
+      logger?.call('Rejected notification with missing or ambiguous amount');
+      return null;
     }
+    final status = _extractStatus(candidate);
     final upiId = _firstMatch(candidate, [_upiId]);
-    final transactionId = _firstGroup(candidate, [_transactionId]);
+    final reference = _firstGroup(candidate, [_transactionId]);
+    // Placeholder text such as "reference not available" is not an identity.
+    final transactionId =
+        reference != null &&
+            RegExp(
+              r'^(?=[a-z0-9/-]*[0-9])[a-z0-9/-]{5,128}$',
+              caseSensitive: false,
+            ).hasMatch(reference)
+        ? reference
+        : null;
     final maskedAccount = _firstGroup(candidate, [_maskedAccount]);
     final note = _firstGroup(candidate, [_note]);
     final counterparty = _extractCounterparty(candidate, direction);
     final rawTitle = event.title?.trim() ?? '';
     final rawBody = event.text?.trim() ?? '';
-    final receivedAt = event.createAt ?? DateTime.now();
+    final receivedAt = event.timestamp != null && event.timestamp! > 0
+        ? DateTime.fromMillisecondsSinceEpoch(event.timestamp!, isUtc: true)
+        : (event.createAt ?? DateTime.now()).toUtc();
+    final sourceId = event.uniqueId?.trim();
+    final notificationId = sourceId != null && sourceId.isNotEmpty
+        ? sourceId
+        : '${packageName}_${receivedAt.microsecondsSinceEpoch}';
     final transactionKey = _buildTransactionKey(
       packageName: packageName,
-      appName: _packageLabels[packageName] ?? packageName,
-      direction: direction,
-      status: status,
-      amount: amount,
-      counterparty: counterparty,
-      upiId: upiId,
       transactionId: transactionId,
-      referenceId: transactionId,
-      note: note,
-      maskedAccount: maskedAccount,
-      rawTitle: rawTitle,
-      rawBody: rawBody,
-      rawText: candidate,
+      sourceId: notificationId,
       receivedAt: receivedAt,
+      message: _matchingPhonePeMessage(event),
     );
-
-    logger?.call(
-      'Parsed payment notification: package=$packageName amount=${amount?.toStringAsFixed(2) ?? 'null'} '
-      'direction=${direction.name} status=${status.name} counterparty=${counterparty ?? 'null'} '
-      'transactionKey=$transactionKey '
-      'sourceId=${event.uniqueId?.trim() ?? 'generated'}',
-    );
+    logger?.call('Parsed incoming payment (${status.name})');
 
     return PaymentNotification(
       transactionKey: transactionKey,
-      sourceId:
-          event.uniqueId?.trim() ??
-          '${packageName}_${event.timestamp ?? event.createAt?.millisecondsSinceEpoch ?? DateTime.now().millisecondsSinceEpoch}',
+      sourceId: notificationId,
       packageName: packageName,
       appName: _packageLabels[packageName] ?? packageName,
       receivedAt: receivedAt,
@@ -334,53 +431,57 @@ class PaymentNotificationParser {
     );
   }
 
+  // A reference identifies a transaction across notification text/status updates.
+  // PhonePe chat messages have their own stable arrival time across reposts.
+  // Without message metadata, keep occurrence identity: IDs alone are reusable.
   static String _buildTransactionKey({
     required String packageName,
-    required String appName,
-    required PaymentDirection direction,
-    required PaymentStatus status,
-    required double? amount,
-    required String? counterparty,
-    required String? upiId,
     required String? transactionId,
-    required String? referenceId,
-    required String? note,
-    required String? maskedAccount,
-    required String rawTitle,
-    required String rawBody,
-    required String rawText,
+    required String sourceId,
     required DateTime receivedAt,
+    Map<String, Object>? message,
   }) {
-    final parts = <String>[
-      'package=${_normalizeKeyPart(packageName)}',
-      'app=${_normalizeKeyPart(appName)}',
-      'direction=${direction.name}',
-      'status=${status.name}',
-      'date=${_formatKeyDate(receivedAt)}',
-      'amount=${amount == null ? 'na' : amount.toStringAsFixed(2)}',
-      'counterparty=${_normalizeKeyPart(counterparty)}',
-      'upi=${_normalizeKeyPart(upiId)}',
-      'transactionId=${_normalizeKeyPart(transactionId)}',
-      'referenceId=${_normalizeKeyPart(referenceId)}',
-      'note=${_normalizeKeyPart(note)}',
-      'maskedAccount=${_normalizeKeyPart(maskedAccount)}',
-      'title=${_normalizeKeyPart(rawTitle)}',
-      'body=${_normalizeKeyPart(rawBody)}',
-      'text=${_normalizeKeyPart(rawText)}',
-    ];
-    return parts.join('|');
+    final reference = transactionId?.trim().toLowerCase();
+    final identity = reference != null && reference.isNotEmpty
+        ? ['reference', packageName, reference]
+        : message != null
+        ? [
+            'phonepe-message',
+            packageName,
+            sourceId,
+            message['time'],
+            message['sender'],
+            message['text'],
+          ]
+        : [
+            'notification',
+            packageName,
+            sourceId,
+            receivedAt.toUtc().microsecondsSinceEpoch,
+          ];
+    return 'v2:${sha256.convert(utf8.encode(jsonEncode(identity)))}';
   }
 
-  static String _formatKeyDate(DateTime value) {
-    final month = value.month.toString().padLeft(2, '0');
-    final day = value.day.toString().padLeft(2, '0');
-    return '${value.year}-$month-$day';
+  static Map<String, Object>? _matchingPhonePeMessage(NotificationEvent event) {
+    final matches = _phonePeMessages(
+      event,
+    ).where((message) => message['text'] == _normalize(event.text)).toList();
+    // Ambiguous messages must be split by parseAll, never guessed from an index.
+    return matches.length == 1 ? matches.single : null;
   }
 
-  static String _normalizeKeyPart(String? value) {
-    final normalized = _normalize(value);
-    return normalized.isEmpty ? 'na' : normalized;
-  }
+  static bool _isMerchantReceiptTitle(String title) => RegExp(
+    r'^(?:(?:₹|Rs\.?|INR)\s*[0-9][0-9,.]*\s+received from\s+.+|.+\s+paid you\s+(?:₹|Rs\.?|INR)\s*[0-9][0-9,.]*)$',
+    caseSensitive: false,
+  ).hasMatch(title);
+
+  static bool supportsPackage(String? packageName) =>
+      _packageLabels.containsKey(packageName?.trim());
+
+  static bool _isSolicitation(String text) => RegExp(
+    r'\b(?:offer|next payment|next recharge|up to|request|requested|requesting|reminder|payment due|pay now|will be credited|will receive|can receive)\b|\bget\b[^|]*\bcashback\b|\b(?:will be|to be|may be)\s+(?:received|credited|processed|added|refunded)\b|\b(?:not|never)\s+(?:been\s+)?(?:received|credited|paid)\b',
+    caseSensitive: false,
+  ).hasMatch(text);
 
   static String _buildCandidateText(NotificationEvent event) {
     final raw = event.raw ?? const <dynamic, dynamic>{};
@@ -396,9 +497,10 @@ class PaymentNotificationParser {
     ];
 
     final buffer = StringBuffer();
+    final seen = <String>{};
     for (final part in parts) {
       final normalized = _normalize(part);
-      if (normalized.isEmpty) {
+      if (normalized.isEmpty || !seen.add(normalized)) {
         continue;
       }
       if (buffer.isNotEmpty) {
@@ -409,101 +511,75 @@ class PaymentNotificationParser {
     return buffer.toString();
   }
 
-  static bool _containsPaymentSignal(String text) {
-    final lower = text.toLowerCase();
-    return _paymentKeywords.any(lower.contains) ||
-        _amountPrefix.hasMatch(text) ||
-        _amountSuffix.hasMatch(text) ||
-        _upiId.hasMatch(text) ||
-        _transactionId.hasMatch(text);
-  }
-
   static double? _extractAmount(String text) {
-    final match =
-        _amountPrefix.firstMatch(text) ?? _amountSuffix.firstMatch(text);
-    if (match == null) {
-      return null;
+    final amounts = <double>{};
+    final contextual = <double>{};
+    for (final pattern in [_amountPrefix, _amountSuffix]) {
+      for (final match in pattern.allMatches(text)) {
+        final digits = match.group(1)!;
+        if (digits.contains(',') &&
+            !RegExp(
+              r'^(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})*,[0-9]{3})(?:\.[0-9]{1,2})?$',
+            ).hasMatch(digits)) {
+          continue;
+        }
+        final before = text.substring(0, match.start).toLowerCase();
+        final after = text.substring(match.end).toLowerCase();
+        if (RegExp(
+          r'\bbalance(?:\s+(?:is|of))?\s*[:=\-]?\s*$',
+        ).hasMatch(before)) {
+          continue;
+        }
+        final value = double.tryParse(digits.replaceAll(',', ''));
+        if (value == null || !value.isFinite) {
+          continue;
+        }
+        amounts.add(value);
+        if (RegExp(
+              r'\b(?:received|credited|paid you|sent you|sent|refund|refund of)(?:\s+(?:a payment|payment|amount|of|successfully))*\s*$',
+            ).hasMatch(before) ||
+            RegExp(
+              r'^\s*(?:(?:has been|was|is|successfully)\s+)*(?:received|credited|from|to you|to your)\b',
+            ).hasMatch(after)) {
+          contextual.add(value);
+        }
+      }
     }
-    final numeric = match.group(1)?.replaceAll(',', '');
-    if (numeric == null || numeric.isEmpty) {
-      return null;
+    if (contextual.length == 1) {
+      return contextual.single;
     }
-    return double.tryParse(numeric);
+    return contextual.isEmpty && amounts.length == 1 ? amounts.single : null;
   }
 
-  static String? _extractCurrency(String text) {
-    final lower = text.toLowerCase();
-    if (lower.contains('rs') || lower.contains('inr')) {
-      return 'INR';
-    }
-    if (text.contains('₹')) {
-      return '₹';
-    }
-    return null;
-  }
+  static String _extractCurrency(String text) => 'INR';
 
   static PaymentDirection _extractDirection(
     String text, {
     required String packageName,
   }) {
-    final lower = text.toLowerCase();
-    if (packageName == 'com.google.android.apps.nbu.paisa.user' ||
-        packageName == 'com.google.android.apps.nbu.paisa.merchant') {
-      if (_containsAny(lower, [
-        'paid you',
-        'received',
-        'credited',
-        'money received',
-        'payment received',
-        'received from',
-        'sent ₹',
-        'sent rs',
-        'sent inr',
-      ])) {
-        return PaymentDirection.incoming;
-      }
-      if (_containsAny(lower, [
-        'you paid',
-        'paid to',
-        'sent to',
-        'debited',
-        'deducted',
-        'spent',
-        'withdrawn',
-        'transferred',
-      ])) {
-        return PaymentDirection.outgoing;
-      }
+    // Explicit outgoing language wins over generic words in the title.
+    if (RegExp(
+      r'\b(?:you (?:have )?(?:paid|sent|transferred)|paid to|sent to|debited|deducted|spent|withdrawn)\b',
+      caseSensitive: false,
+    ).hasMatch(text)) {
+      return PaymentDirection.outgoing;
     }
-
-    if (packageName == 'com.phonepe.app') {
-      final incomingPhonePe =
-          _containsAny(lower, ['sent ₹', 'sent rs', 'sent inr']) &&
-          _containsAny(lower, [
-            'to you',
-            'to your bank account',
-            'money received',
-            'received',
-            'credited',
-          ]);
-      if (incomingPhonePe) {
-        return PaymentDirection.incoming;
-      }
-    }
-
-    if (_containsAny(lower, ['received', 'credited', 'refund', 'added'])) {
+    if (RegExp(
+          r'\b(?:received|credited|paid you|sent you|refund(?:ed)?|added)\b',
+          caseSensitive: false,
+        ).hasMatch(text) ||
+        RegExp(
+          r'\bsent\s+(?:₹|rs\.?|inr)\s*[0-9][0-9,.]*\s+to (?:you|your bank account)\b',
+          caseSensitive: false,
+        ).hasMatch(text)) {
       return PaymentDirection.incoming;
     }
-    if (_containsAny(lower, [
-      'paid',
-      'sent',
-      'debited',
-      'deducted',
-      'spent',
-      'withdrawn',
-      'transferred',
-    ])) {
-      return PaymentDirection.outgoing;
+    if (packageName.startsWith('com.google.android.apps.nbu.paisa.') &&
+        RegExp(
+          r'\b[a-z][a-z ._-]+\s+(?:has )?sent\s+(?:₹|rs\.?|inr)\s*[0-9]',
+          caseSensitive: false,
+        ).hasMatch(text)) {
+      return PaymentDirection.incoming;
     }
     return PaymentDirection.unknown;
   }
@@ -540,14 +616,14 @@ class PaymentNotificationParser {
     ])) {
       return PaymentStatus.success;
     }
-    return PaymentStatus.unknown;
+    return PaymentStatus.success;
   }
 
   static String? _extractCounterparty(String text, PaymentDirection direction) {
     final patterns = <RegExp>[
       if (direction == PaymentDirection.incoming)
         RegExp(
-          r'\b(?:received from|from)\s+([a-z0-9@._&\-\s]{2,80}?)(?=(?:\s+(?:via|using|on|at|for|to|in|upi|imps|neft|rtgs|credited|debited|sent|received|paid|transferred)\b)|[,.|;:]|$)',
+          r'\b(?:received from|from)\s+([a-z0-9@._&\-\s]{2,80}?)(?=(?:\s+(?:via|using|on|at|for|to|in|upi|imps|neft|rtgs|txn|utr|rrn|reference|note|credited|debited|sent|received|paid|transferred)\b)|[,.|;:]|$)',
           caseSensitive: false,
         ),
       if (direction == PaymentDirection.outgoing)
@@ -627,7 +703,7 @@ class PaymentNotificationParser {
     }
     return value
         .replaceAll('\u200b', '')
-        .replaceAll('\n', ' ')
+        .replaceAll('\n', ' | ')
         .replaceAll('\r', ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();

@@ -28,9 +28,17 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        testInstrumentationRunner = "com.example.payment_tracker.PhonePeMetadataInstrumentation"
     }
 
     buildTypes {
+        debug {
+            // Opt-in isolated target for native metadata tests on a real phone.
+            // Never replace the user's release app with a debuggable test app.
+            if (providers.gradleProperty("phonepeMetadataTest").orNull == "true") {
+                applicationIdSuffix = ".metadata_test"
+            }
+        }
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
