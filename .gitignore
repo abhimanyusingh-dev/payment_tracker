@@ -43,3 +43,20 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Local configuration and dashboard outputs
+lib/supabase_config.dart
+react-dashboard/.env.local
+react-dashboard/node_modules/
+react-dashboard/dist/
+supabase/.temp/
+config/flutter.local.json
+
+# Kotlin build cache
+/android/.kotlin/
+
+# Private database rollout backups
+.rollout-backups/
+
+# Private investigation report containing receipt evidence
+/docs/payment_capture_analysis_20261215.md
