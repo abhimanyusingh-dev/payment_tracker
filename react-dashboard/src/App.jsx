@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { isSupabaseConfigured, supabase } from './supabase';
+import { PAYMENT_APPS, PAYMENT_TIME_ZONE, paymentDateKey, queryPayments } from './payments';
 
 const formatMoney = (value, currency = '₹') => {
   const amount = Number(value || 0);
@@ -19,6 +20,7 @@ const formatTimestamp = (value) => {
 
   const date = new Date(value);
   return new Intl.DateTimeFormat('en-IN', {
+    timeZone: PAYMENT_TIME_ZONE,
     dateStyle: 'medium',
     timeStyle: 'short',
   }).format(date);
@@ -29,25 +31,14 @@ const formatDayLabel = (value) => {
     return 'Unknown day';
   }
 
-  const date = new Date(`${value}T00:00:00`);
+  const date = new Date(`${value}T00:00:00+05:30`);
   return new Intl.DateTimeFormat('en-IN', {
+    timeZone: PAYMENT_TIME_ZONE,
     weekday: 'long',
     day: 'numeric',
     month: 'long',
     year: 'numeric',
   }).format(date);
-};
-
-const toLocalDateKey = (value) => {
-  if (!value) {
-    return '';
-  }
-
-  const date = new Date(value);
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
 };
 
 const normalizePayment = (row) => ({
@@ -138,91 +129,98 @@ function PaymentCard({ payment }) {
   );
 }
 
+function Pagination({ page, pageSize, count, busy, onPageChange, onPageSizeChange, position }) {
+  const pages = Math.max(1, Math.ceil(count / pageSize));
+  return (
+    <nav className="pagination" aria-label={`Payment pagination ${position}`}>
+      <label>
+        Payments per page
+        <select value={pageSize} onChange={(event) => onPageSizeChange(Number(event.target.value))}>
+          {[25, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+        </select>
+      </label>
+      <p role="status" aria-live="polite">
+        {busy ? 'Loading payments...' : `${count ? page * pageSize + 1 : 0}–${Math.min((page + 1) * pageSize, count)} of ${count} payments · Page ${page + 1} of ${pages}`}
+      </p>
+      <div className="pagination__buttons">
+        <button type="button" disabled={busy || page === 0} onClick={() => onPageChange(0)}>First</button>
+        <button type="button" disabled={busy || page === 0} onClick={() => onPageChange(page - 1)}>Previous</button>
+        <button type="button" disabled={busy || page >= pages - 1} onClick={() => onPageChange(page + 1)}>Next</button>
+        <button type="button" disabled={busy || page >= pages - 1} onClick={() => onPageChange(pages - 1)}>Last</button>
+      </div>
+    </nav>
+  );
+}
+
 export default function App() {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [appFilter, setAppFilter] = useState('all');
-  const [dateFilter, setDateFilter] = useState('');
-
-  const loadPayments = async () => {
-    if (!isSupabaseConfigured) {
-      setError('Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY.');
-      setLoading(false);
-      setRefreshing(false);
-      return;
-    }
-
-    setError('');
-    setRefreshing(true);
-
-    const { data, error: queryError } = await supabase
-      .from('payment_events')
-      .select('*')
-      .eq('received', true)
-      .order('timestamp', { ascending: false })
-      .limit(500);
-
-    if (queryError) {
-      setError(queryError.message);
-      setLoading(false);
-      setRefreshing(false);
-      return;
-    }
-
-    setRows((data || []).map(normalizePayment));
-    setLoading(false);
-    setRefreshing(false);
-  };
+  const [dateFilter, setDateFilter] = useState('today');
+  const [today, setToday] = useState(() => paymentDateKey());
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(50);
+  const [count, setCount] = useState(0);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const selectedDate = dateFilter === 'today' ? today : dateFilter;
 
   useEffect(() => {
-    loadPayments();
-  }, []);
-
-  const appOptions = useMemo(() => {
-    return Array.from(new Set(rows.map((row) => row.appName))).sort();
-  }, [rows]);
-
-  const filteredRows = useMemo(() => {
-    const term = search.trim().toLowerCase();
-    return rows.filter((row) => {
-      if (appFilter !== 'all' && row.appName !== appFilter) {
-        return false;
+    const timer = setInterval(() => {
+      const currentDay = paymentDateKey();
+      if (currentDay !== today) {
+        setToday(currentDay);
+        if (dateFilter === 'today') setPage(0);
       }
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [today, dateFilter]);
 
-      if (dateFilter && toLocalDateKey(row.timestamp) !== dateFilter) {
-        return false;
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError('');
+    setRows([]);
+    setCount(0);
+    const load = async () => {
+      try {
+        if (!isSupabaseConfigured) throw new Error('Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY.');
+        const { data, count: total, error: queryError } = await queryPayments(supabase, {
+          page, pageSize, date: selectedDate, app: appFilter, search, signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (queryError) throw queryError;
+        const lastPage = Math.max(0, Math.ceil((total || 0) / pageSize) - 1);
+        if (page > lastPage) {
+          setPage(lastPage);
+          return;
+        }
+        setRows((data || []).map(normalizePayment));
+        setCount(total || 0);
+      } catch (queryError) {
+        if (!controller.signal.aborted) setError(queryError.message || 'Unable to load payments. Please refresh.');
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
       }
+    };
+    load();
+    return () => controller.abort();
+  }, [page, pageSize, selectedDate, appFilter, search, refreshVersion]);
 
-      if (!term) {
-        return true;
-      }
-
-        return [
-          row.appName,
-          row.packageName,
-          row.transactionKey,
-          row.title,
-          row.description,
-          row.payeeName,
-          row.transactionId,
-          row.referenceId,
-          row.upiId,
-        row.note,
-        row.rawBody,
-      ]
-        .filter(Boolean)
-        .some((field) => String(field).toLowerCase().includes(term));
-    });
-  }, [rows, search, appFilter, dateFilter]);
+  const changeDate = (date) => { setDateFilter(date); setPage(0); };
+  const appOptions = Array.from(new Set([...PAYMENT_APPS, ...rows.map((row) => row.appName), appFilter]))
+    .filter((app) => app && app !== 'all').sort();
+  const paginationProps = {
+    page, pageSize, count, busy: loading || Boolean(error), onPageChange: setPage,
+    onPageSizeChange: (size) => { setPageSize(size); setPage(0); },
+  };
 
   const dayGroups = useMemo(() => {
     const grouped = new Map();
 
-    for (const row of filteredRows) {
-      const key = toLocalDateKey(row.timestamp) || 'unknown';
+    for (const row of rows) {
+      const key = paymentDateKey(row.timestamp) || 'unknown';
       if (!grouped.has(key)) {
         grouped.set(key, []);
       }
@@ -236,15 +234,15 @@ export default function App() {
       total: groupRows.reduce((sum, row) => sum + row.amount, 0),
       latest: groupRows[0]?.timestamp || '',
     }));
-  }, [filteredRows]);
+  }, [rows]);
 
   const totals = useMemo(() => {
-    return filteredRows.reduce(
+    return rows.reduce(
       (acc, row) => {
         acc.count += 1;
         acc.credited += row.amount;
         acc.apps.add(row.appName);
-        acc.latest = row.timestamp || acc.latest;
+        acc.latest = acc.latest || row.timestamp;
         return acc;
       },
       {
@@ -254,7 +252,7 @@ export default function App() {
         latest: '',
       },
     );
-  }, [filteredRows]);
+  }, [rows]);
 
   return (
     <main className="shell">
@@ -277,11 +275,15 @@ export default function App() {
         <div className="hero__status">
           <span className={`status-dot ${error ? 'status-dot--error' : 'status-dot--ok'}`} />
           <div>
-            <strong>{error ? 'Sync issue' : 'Connected'}</strong>
-            <p>{error || 'Payment_events is live.'}</p>
+            <strong>{error ? 'Sync issue' : loading ? 'Loading' : 'Connected'}</strong>
+            <p>{error || 'Showing successful payments.'}</p>
           </div>
-          <button type="button" onClick={loadPayments} disabled={refreshing}>
-            {refreshing ? 'Refreshing...' : 'Refresh'}
+          <button type="button" onClick={async () => {
+            const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
+            if (signOutError) setError(signOutError.message);
+          }}>Sign out</button>
+          <button type="button" onClick={() => setRefreshVersion((value) => value + 1)} disabled={loading}>
+            {loading ? 'Loading...' : 'Refresh'}
           </button>
         </div>
       </section>
@@ -293,13 +295,13 @@ export default function App() {
             type="search"
             placeholder="App, payee, UPI, note..."
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) => { setSearch(event.target.value); setPage(0); }}
           />
         </label>
 
         <label>
           <span>App</span>
-          <select value={appFilter} onChange={(event) => setAppFilter(event.target.value)}>
+          <select value={appFilter} onChange={(event) => { setAppFilter(event.target.value); setPage(0); }}>
             <option value="all">All apps</option>
             {appOptions.map((app) => (
               <option key={app} value={app}>
@@ -309,22 +311,24 @@ export default function App() {
           </select>
         </label>
 
-        <label>
-          <span>Date</span>
-          <input
-            type="date"
-            value={dateFilter}
-            onChange={(event) => setDateFilter(event.target.value)}
-          />
-        </label>
+        <div className="date-filter">
+          <label>
+            <span>Date (IST)</span>
+            <input type="date" value={selectedDate} onChange={(event) => changeDate(event.target.value)} />
+          </label>
+          <div className="date-filter__shortcuts">
+            <button type="button" aria-pressed={dateFilter === 'today'} onClick={() => changeDate('today')}>Today</button>
+            <button type="button" aria-pressed={dateFilter === ''} onClick={() => changeDate('')}>All dates</button>
+          </div>
+        </div>
 
       </section>
 
       <section className="stats">
         <StatCard
-          label="Visible payments"
-          value={totals.count}
-          hint="Rows matching the current filters."
+          label="Matching payments"
+          value={loading ? '…' : count}
+          hint="All payments matching the current filters."
           tone="teal"
         />
 {/*         <StatCard */}
@@ -334,15 +338,15 @@ export default function App() {
 {/*           tone="green" */}
 {/*         /> */}
         <StatCard
-          label="Apps in view"
+          label="Apps on this page"
           value={totals.apps.size}
           hint={`${totals.apps.size} payment app${totals.apps.size === 1 ? '' : 's'} shown.`}
           tone="blue"
         />
         <StatCard
-          label="Days in view"
+          label="Days on this page"
           value={dayGroups.length}
-          hint="Grouped by calendar day."
+          hint="Grouped by calendar day in IST."
           tone="teal"
         />
       </section>
@@ -352,21 +356,21 @@ export default function App() {
           <div>
             <h2>Transactions</h2>
             <p>
-              {dateFilter ? formatDayLabel(dateFilter) : 'All days'} · Latest sync:{' '}
+              {selectedDate ? formatDayLabel(selectedDate) : 'All days'} · IST · Latest on this page:{' '}
               {totals.latest ? formatTimestamp(totals.latest) : 'No records yet'}
             </p>
           </div>
           <div className="content__count">
-            {filteredRows.length} rows across {dayGroups.length} day
-            {dayGroups.length === 1 ? '' : 's'}
+            {loading ? 'Loading...' : `${count} matching payments`}
           </div>
         </div>
 
+        <Pagination {...paginationProps} position="top" />
         {loading ? (
           <div className="empty-state">Loading payment rows from Supabase...</div>
         ) : error ? (
           <div className="empty-state empty-state--error">{error}</div>
-        ) : filteredRows.length === 0 ? (
+        ) : rows.length === 0 ? (
           <div className="empty-state">
             No payments match the current filters. Try a broader search or refresh the data.
           </div>
@@ -377,7 +381,7 @@ export default function App() {
                 <div className="day-group__header">
                   <div>
                     <h3>{group.label}</h3>
-                    <p>{group.rows.length} credited payment{group.rows.length === 1 ? '' : 's'}</p>
+                    <p>{group.rows.length} credited payment{group.rows.length === 1 ? '' : 's'} on this page</p>
                   </div>
                   <strong>{formatMoney(group.total)}</strong>
                 </div>
@@ -390,6 +394,7 @@ export default function App() {
             ))}
           </div>
         )}
+        {!loading && !error && count > 0 && <Pagination {...paginationProps} position="bottom" />}
       </section>
     </main>
   );
